@@ -611,14 +611,12 @@ track(RunService.Heartbeat:Connect(function(dt)
 end))
 
 -- ===== outgoing remote logger =====
--- Records FireServer / InvokeServer calls so the real attack remote can be identified.
--- Needs hookmetamethod or getrawmetatable + setreadonly; reports "unsupported" otherwise.
+-- Records RemoteEvent / UnreliableRemoteEvent FireServer calls so the attack remote can be identified.
+-- Hooks are installed only while logging and removed on stop. A global __namecall hook was dropped:
+-- on Solara it breaks yielding namecalls ("cannot resume dead coroutine"). InvokeServer yields, so it is not hooked.
 local logging = false
 local remoteStats = {} -- [path] = { n, args, order }
 local remoteOrder = 0
-local hookMode = nil   -- "hookmeta" | "rawmeta" | nil
-local oldNamecall = nil
-local rawMt = nil
 
 local function pathOf(inst)
 	local parts = {}
@@ -656,7 +654,7 @@ local function fmtArg(v, depth)
 	return tostring(v)
 end
 
-local hookSeen, hookMethodHits, fnHits = 0, 0, 0
+local fnHits = 0
 local fnHooks = {} -- { target, old }
 local lastSelf, lastStr, lastT = nil, "", 0
 
@@ -687,24 +685,11 @@ local function recordCall(self, method, args)
 	end)
 end
 
-local function namecallHandler(self, ...)
-	local method = getnamecallmethod()
-	if logging then
-		hookSeen += 1
-		if method == "FireServer" or method == "InvokeServer" then
-			hookMethodHits += 1
-			recordCall(self, method, table.pack(...))
-		end
-	end
-	return oldNamecall(self, ...)
-end
-
 local function installFnHooks()
 	if not hookfunction then return end
 	local wrap = newcclosure or function(f) return f end
 	local samples = {
 		{ "RemoteEvent", "FireServer" },
-		{ "RemoteFunction", "InvokeServer" },
 		{ "UnreliableRemoteEvent", "FireServer" },
 	}
 	for _, sample in ipairs(samples) do
@@ -727,44 +712,12 @@ local function installFnHooks()
 end
 
 local function installHook()
-	if hookMode or #fnHooks > 0 then return true end
-	local wrap = newcclosure or function(f) return f end
-	if getnamecallmethod then
-		local ok = pcall(function()
-			if hookmetamethod then
-				oldNamecall = hookmetamethod(game, "__namecall", wrap(namecallHandler))
-				hookMode = "hookmeta"
-			else
-				rawMt = getrawmetatable(game)
-				oldNamecall = rawMt.__namecall
-				setreadonly(rawMt, false)
-				rawMt.__namecall = wrap(namecallHandler)
-				setreadonly(rawMt, true)
-				hookMode = "rawmeta"
-			end
-		end)
-		if not ok then
-			hookMode = nil
-			oldNamecall = nil
-		end
-	end
+	if #fnHooks > 0 then return true end
 	installFnHooks()
-	return hookMode ~= nil or #fnHooks > 0
+	return #fnHooks > 0
 end
 
 local function removeHook()
-	if hookMode then
-		pcall(function()
-			if hookMode == "hookmeta" then
-				hookmetamethod(game, "__namecall", oldNamecall)
-			else
-				setreadonly(rawMt, false)
-				rawMt.__namecall = oldNamecall
-				setreadonly(rawMt, true)
-			end
-		end)
-		hookMode = nil
-	end
 	for _, h in ipairs(fnHooks) do
 		pcall(function() hookfunction(h.target, h.old) end)
 	end
@@ -778,8 +731,7 @@ local function buildRemoteReport()
 	end
 	table.sort(list, function(a, b) return a.order < b.order end)
 	local out = {
-		string.format("hooks: namecall=%s (%d calls seen, %d FireServer/InvokeServer) | function hooks=%d (%d hits)",
-			tostring(hookMode), hookSeen, hookMethodHits, #fnHooks, fnHits),
+		string.format("FireServer hooks installed=%d | calls captured=%d", #fnHooks, fnHits),
 		"outgoing remote calls (n = count, last args):",
 	}
 	for _, r in ipairs(list) do
@@ -971,7 +923,7 @@ track(btnLog.MouseButton1Click:Connect(function()
 		end
 		table.clear(remoteStats)
 		remoteOrder = 0
-		hookSeen, hookMethodHits, fnHits = 0, 0, 0
+		fnHits = 0
 		logging = true
 		btnLog.Text = "Remote log: ON (click to copy)"
 		btnLog.BackgroundColor3 = ON
@@ -981,6 +933,7 @@ track(btnLog.MouseButton1Click:Connect(function()
 		btnLog.Text = "Remote log: off"
 		btnLog.BackgroundColor3 = OFF
 		local report = buildRemoteReport()
+		removeHook()
 		print("[BPEsp remotes]\n" .. report)
 		local copied = copyOrShow("Remote log", report)
 		setStatus(copied and "remote log copied, window open" or "remote log in window: Ctrl+A, Ctrl+C", true)
