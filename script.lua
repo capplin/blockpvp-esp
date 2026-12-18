@@ -27,10 +27,11 @@ local CFG = {
 	hitboxMin = 1.5,
 	hitboxMax = 8,
 	hitboxStep = 0.5,
+	boxColor = Color3.fromRGB(80, 200, 255),
 	panelKey = Enum.KeyCode.RightShift,
 }
 
-local state = { esp = false, hitbox = false, hitboxScale = CFG.hitboxScale }
+local state = { esp = false, hitbox = false, boxes = false, hitboxScale = CFG.hitboxScale }
 local conns = {}
 local esp = {} -- [Model] = { root, ref, hl, bb, label }
 local lastStatus = ""
@@ -70,7 +71,7 @@ espFolder.Name = "ESP"
 espFolder.Parent = gui
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(270, 238)
+frame.Size = UDim2.fromOffset(270, 310)
 frame.Position = UDim2.fromOffset(40, 120)
 frame.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
 frame.BorderSizePixel = 0
@@ -120,12 +121,14 @@ sizeLabel.TextColor3 = Color3.fromRGB(235, 235, 240)
 sizeLabel.Text = ""
 sizeLabel.Parent = frame
 
-local btnDump = mkButton("Dump structure (copy)", 4)
-local btnUnload = mkButton("Unload", 5)
+local btnBoxes = mkButton("Show hitbox: off", 4)
+local btnLog = mkButton("Remote log: off", 5)
+local btnDump = mkButton("Dump structure (copy)", 6)
+local btnUnload = mkButton("Unload", 7)
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -16, 0, 18)
-statusLabel.Position = UDim2.fromOffset(8, 216)
+statusLabel.Position = UDim2.fromOffset(8, 288)
 statusLabel.BackgroundTransparency = 1
 statusLabel.Font = Enum.Font.Code
 statusLabel.TextSize = 11
@@ -150,6 +153,8 @@ local function refresh()
 	btnHitbox.Text = "Hitbox: " .. (state.hitbox and "ON" or "off")
 	btnHitbox.BackgroundColor3 = state.hitbox and ON or OFF
 	sizeLabel.Text = string.format("size %.1fx", state.hitboxScale)
+	btnBoxes.Text = "Show hitbox: " .. (state.boxes and "ON" or "off")
+	btnBoxes.BackgroundColor3 = state.boxes and ON or OFF
 end
 
 -- ===== player name resolution =====
@@ -211,7 +216,7 @@ local function buildEsp(model, root)
 	local bb = Instance.new("BillboardGui")
 	bb.Adornee = root
 	bb.AlwaysOnTop = true
-	bb.Size = UDim2.fromOffset(140, 34)
+	bb.Size = UDim2.fromOffset(160, 48)
 	bb.StudsOffset = Vector3.new(0, 3, 0)
 	bb.MaxDistance = math.huge
 	bb.Parent = espFolder
@@ -364,7 +369,11 @@ local function updateEsp()
 				local d = (camPos - e.ref.Position).Magnitude
 				if d == d then dist = tostring(math.floor(d)) end
 			end
-			e.label.Text = string.format("%s\n%s st", plr and plr.Name or tagName or m.Name, dist)
+			local hbSize = "no hitbox"
+			if hb then
+				hbSize = string.format("hb %.1f x %.1f x %.1f", hb.Size.X, hb.Size.Y, hb.Size.Z)
+			end
+			e.label.Text = string.format("%s\n%s st\n%s", plr and plr.Name or tagName or m.Name, dist, hbSize)
 			drawn += 1
 		end
 	end
@@ -451,6 +460,185 @@ track(RunService.Heartbeat:Connect(function(dt)
 	local ok, err = pcall(enforceHitboxes)
 	if not ok then warn("[BPEsp] hitbox enforce: " .. tostring(err)) end
 end))
+
+-- ===== hitbox outlines =====
+-- SelectionBox follows the part's live Size, so this shows what the client currently holds.
+local boxes = {} -- [BasePart] = SelectionBox
+local boxAcc = 0
+
+local function dropBox(part)
+	local b = boxes[part]
+	if b then
+		b:Destroy()
+		boxes[part] = nil
+	end
+end
+
+local function clearBoxes()
+	for part in pairs(boxes) do
+		dropBox(part)
+	end
+end
+
+local function updateBoxes()
+	local hitboxes = collectHitboxes()
+	local anchorPos = findSelfAnchor()
+	local ownPart = anchorPos and nearestPart(anchorPos, hitboxes, CFG.matchRadius) or nil
+	local seen = {}
+	for _, part in ipairs(hitboxes) do
+		local tag = nametagText(part)
+		local isOwn = (part == ownPart) or (tag ~= nil and (tag == LocalPlayer.Name or tag == LocalPlayer.DisplayName))
+		if not isOwn then
+			seen[part] = true
+			if not boxes[part] then
+				local sb = Instance.new("SelectionBox")
+				sb.Adornee = part
+				sb.LineThickness = 0.04
+				sb.Color3 = CFG.boxColor
+				sb.SurfaceColor3 = CFG.boxColor
+				sb.SurfaceTransparency = 0.88
+				sb.Parent = espFolder
+				boxes[part] = sb
+			end
+		end
+	end
+	for part in pairs(boxes) do
+		if not seen[part] then dropBox(part) end
+	end
+end
+
+track(RunService.Heartbeat:Connect(function(dt)
+	if not state.boxes then return end
+	boxAcc += dt
+	if boxAcc < 0.25 then return end
+	boxAcc = 0
+	local ok, err = pcall(updateBoxes)
+	if not ok then warn("[BPEsp] boxes: " .. tostring(err)) end
+end))
+
+-- ===== outgoing remote logger =====
+-- Records FireServer / InvokeServer calls so the real attack remote can be identified.
+-- Needs hookmetamethod or getrawmetatable + setreadonly; reports "unsupported" otherwise.
+local logging = false
+local remoteStats = {} -- [path] = { n, args, order }
+local remoteOrder = 0
+local hookMode = nil   -- "hookmeta" | "rawmeta" | nil
+local oldNamecall = nil
+local rawMt = nil
+
+local function pathOf(inst)
+	local parts = {}
+	local cur = inst
+	local guard = 0
+	while cur and cur ~= game and guard < 12 do
+		parts[#parts + 1] = tostring(cur.Name)
+		cur = cur.Parent
+		guard += 1
+	end
+	local out = {}
+	for i = #parts, 1, -1 do
+		out[#out + 1] = parts[i]
+	end
+	return table.concat(out, ".")
+end
+
+local function fmtArg(v, depth)
+	local t = typeof(v)
+	if t == "Instance" then
+		return pathOf(v)
+	elseif t == "table" then
+		if depth >= 1 then return "{nested}" end
+		local parts, n = {}, 0
+		for k, x in pairs(v) do
+			n += 1
+			if n > 8 then
+				parts[#parts + 1] = "more"
+				break
+			end
+			parts[#parts + 1] = tostring(k) .. "=" .. fmtArg(x, depth + 1)
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	end
+	return tostring(v)
+end
+
+local function namecallHandler(self, ...)
+	local method = getnamecallmethod()
+	if logging and (method == "FireServer" or method == "InvokeServer") then
+		local args = table.pack(...)
+		pcall(function()
+			local cls = self.ClassName
+			if cls == "RemoteEvent" or cls == "RemoteFunction" then
+				local path = pathOf(self)
+				local s = remoteStats[path]
+				if not s then
+					remoteOrder += 1
+					s = { n = 0, args = "", order = remoteOrder }
+					remoteStats[path] = s
+				end
+				s.n += 1
+				local parts = {}
+				for i = 1, args.n do
+					parts[i] = fmtArg(args[i], 0)
+				end
+				s.args = string.sub(method .. "(" .. table.concat(parts, ", ") .. ")", 1, 300)
+			end
+		end)
+	end
+	return oldNamecall(self, ...)
+end
+
+local function installHook()
+	if hookMode then return true end
+	if not getnamecallmethod then return false end
+	local wrap = newcclosure or function(f) return f end
+	local ok = pcall(function()
+		if hookmetamethod then
+			oldNamecall = hookmetamethod(game, "__namecall", wrap(namecallHandler))
+			hookMode = "hookmeta"
+		else
+			rawMt = getrawmetatable(game)
+			oldNamecall = rawMt.__namecall
+			setreadonly(rawMt, false)
+			rawMt.__namecall = wrap(namecallHandler)
+			setreadonly(rawMt, true)
+			hookMode = "rawmeta"
+		end
+	end)
+	if not ok then
+		hookMode = nil
+		oldNamecall = nil
+	end
+	return ok and hookMode ~= nil
+end
+
+local function removeHook()
+	if not hookMode then return end
+	pcall(function()
+		if hookMode == "hookmeta" then
+			hookmetamethod(game, "__namecall", oldNamecall)
+		else
+			setreadonly(rawMt, false)
+			rawMt.__namecall = oldNamecall
+			setreadonly(rawMt, true)
+		end
+	end)
+	hookMode = nil
+end
+
+local function buildRemoteReport()
+	local list = {}
+	for path, s in pairs(remoteStats) do
+		list[#list + 1] = { path = path, n = s.n, args = s.args, order = s.order }
+	end
+	table.sort(list, function(a, b) return a.order < b.order end)
+	local out = { "outgoing remote calls (n = count, last args):" }
+	for _, r in ipairs(list) do
+		out[#out + 1] = string.format("%s | n=%d | %s", r.path, r.n, r.args)
+	end
+	if #list == 0 then out[#out + 1] = "none captured" end
+	return table.concat(out, "\n")
+end
 
 -- ===== structure dump =====
 local function fmtAttrs(inst)
@@ -603,10 +791,50 @@ end
 track(btnMinus.MouseButton1Click:Connect(function() stepScale(-CFG.hitboxStep) end))
 track(btnPlus.MouseButton1Click:Connect(function() stepScale(CFG.hitboxStep) end))
 
+track(btnBoxes.MouseButton1Click:Connect(function()
+	state.boxes = not state.boxes
+	if state.boxes then
+		boxAcc = 1
+	else
+		clearBoxes()
+	end
+	refresh()
+end))
+
+track(btnLog.MouseButton1Click:Connect(function()
+	if not logging then
+		if not installHook() then
+			setStatus("hook unsupported on this executor")
+			return
+		end
+		table.clear(remoteStats)
+		remoteOrder = 0
+		logging = true
+		btnLog.Text = "Remote log: ON (click to copy)"
+		btnLog.BackgroundColor3 = ON
+		setStatus("logging: swing at someone, click again")
+	else
+		logging = false
+		btnLog.Text = "Remote log: off"
+		btnLog.BackgroundColor3 = OFF
+		local report = buildRemoteReport()
+		print("[BPEsp remotes]\n" .. report)
+		local copied = false
+		if setclipboard then
+			copied = pcall(setclipboard, report)
+		end
+		setStatus(copied and "remote log copied to clipboard" or "remote log printed to console")
+	end
+end))
+
 -- ===== single cleanup path =====
 local function destroy()
 	state.esp = false
 	state.hitbox = false
+	state.boxes = false
+	logging = false
+	removeHook()
+	clearBoxes()
 	restoreHitboxes()
 	clearEsp()
 	for _, c in ipairs(conns) do
