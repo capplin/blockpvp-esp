@@ -70,6 +70,28 @@ local espFolder = Instance.new("Folder")
 espFolder.Name = "ESP"
 espFolder.Parent = gui
 
+-- removal tracking: env.__BPEspEvents survives a deleted panel and can be read afterwards
+local events = {}
+env.__BPEspEvents = events
+local destroyedByUs = false
+local function ev(s)
+	events[#events + 1] = string.format("%.2f %s", os.clock(), s)
+end
+local guiParent = gui.Parent
+ev("created in " .. tostring(guiParent and guiParent.Name))
+
+track(gui.AncestryChanged:Connect(function()
+	if destroyedByUs then return end
+	if not gui:IsDescendantOf(game) then
+		ev("EXTERNAL removal of panel gui")
+		local ok = pcall(function() gui.Parent = guiParent end)
+		ev("re-parent attempt ok=" .. tostring(ok) .. " parent=" .. tostring(gui.Parent))
+	end
+end))
+track(gui.Destroying:Connect(function()
+	if not destroyedByUs then ev("EXTERNAL Destroying fired") end
+end))
+
 local frame = Instance.new("Frame")
 frame.Size = UDim2.fromOffset(270, 310)
 frame.Position = UDim2.fromOffset(40, 120)
@@ -966,6 +988,8 @@ end))
 
 -- ===== single cleanup path =====
 local function destroy()
+	destroyedByUs = true
+	ev("destroy() called: " .. debug.traceback())
 	state.esp = false
 	state.hitbox = false
 	state.boxes = false
