@@ -1,0 +1,511 @@
+-- BlockPvP ESP | Luau | Solara-compatible (stock Roblox API only)
+-- [workspace layout | PlaceId 104293512812895 | dump 2026-12-18 | folder/part NAMES confirmed from dump]
+-- Nametag text lookup (PlayerHitbox.nametag) is UNCONFIRMED: use "Dump structure" to verify.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+
+local env = (getgenv and getgenv()) or _G
+for _, key in ipairs({ "__BPEsp", "__BPTroll" }) do
+	if env[key] then
+		pcall(env[key].destroy)
+		env[key] = nil
+	end
+end
+
+local CFG = {
+	folders = { "Bodies" },          -- add "MobRigs" to draw the practice bots
+	hitboxFolder = "Entities",
+	selfAnchor = "OwnNametagAnchor",
+	matchRadius = 6,                 -- studs, uncalibrated: body-to-hitbox and body-to-anchor match
+	maxPerFolder = 200,
+	defaultColor = Color3.fromRGB(255, 60, 60),
+	tickRate = 0.15,
+	panelKey = Enum.KeyCode.RightShift,
+}
+
+local state = { esp = false }
+local conns = {}
+local esp = {} -- [Model] = { root, ref, hl, bb, label }
+local lastStatus = ""
+
+local function track(c)
+	conns[#conns + 1] = c
+	return c
+end
+
+local function plausible(v)
+	local m = v.Magnitude
+	return m == m and m < 1e5
+end
+
+local function getRoot(model)
+	local r = model:FindFirstChild("HumanoidRootPart")
+		or model.PrimaryPart
+		or model:FindFirstChild("Head")
+		or model:FindFirstChildWhichIsA("BasePart", true)
+	if r and r:IsA("BasePart") and plausible(r.Position) then return r end
+	return nil
+end
+
+-- ===== UI =====
+local gui = Instance.new("ScreenGui")
+gui.Name = "BPEsp"
+gui.ResetOnSpawn = false
+local okParent = pcall(function()
+	gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+end)
+if not okParent or not gui.Parent then
+	gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local espFolder = Instance.new("Folder")
+espFolder.Name = "ESP"
+espFolder.Parent = gui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(270, 166)
+frame.Position = UDim2.fromOffset(40, 120)
+frame.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+frame.BorderSizePixel = 0
+frame.Parent = gui
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 26)
+title.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+title.BorderSizePixel = 0
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextColor3 = Color3.fromRGB(235, 235, 240)
+title.Text = "BlockPvP ESP  [RShift]"
+title.Parent = frame
+
+local function mkButton(text, row)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, -16, 0, 28)
+	b.Position = UDim2.fromOffset(8, 34 + (row - 1) * 36)
+	b.BackgroundColor3 = Color3.fromRGB(52, 52, 62)
+	b.BorderSizePixel = 0
+	b.Font = Enum.Font.Gotham
+	b.TextSize = 14
+	b.TextColor3 = Color3.fromRGB(235, 235, 240)
+	b.Text = text
+	b.AutoButtonColor = true
+	b.Parent = frame
+	return b
+end
+
+local btnEsp = mkButton("ESP: off", 1)
+local btnDump = mkButton("Dump structure (copy)", 2)
+local btnUnload = mkButton("Unload", 3)
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -16, 0, 18)
+statusLabel.Position = UDim2.fromOffset(8, 144)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Font = Enum.Font.Code
+statusLabel.TextSize = 11
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextColor3 = Color3.fromRGB(170, 170, 180)
+statusLabel.Text = "idle"
+statusLabel.Parent = frame
+
+local ON = Color3.fromRGB(46, 125, 80)
+local OFF = Color3.fromRGB(52, 52, 62)
+
+local function setStatus(text)
+	if text ~= lastStatus then
+		lastStatus = text
+		statusLabel.Text = text
+	end
+end
+
+local function refresh()
+	btnEsp.Text = "ESP: " .. (state.esp and "ON" or "off")
+	btnEsp.BackgroundColor3 = state.esp and ON or OFF
+end
+
+-- ===== player name resolution =====
+local function playerLookup()
+	local map = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		map[plr.Name] = plr
+		map[plr.DisplayName] = plr
+		map[tostring(plr.UserId)] = plr
+	end
+	return map
+end
+
+local function resolvePlayer(model, lookup)
+	local hit = lookup[model.Name]
+	if hit then return hit end
+	for _, v in pairs(model:GetAttributes()) do
+		if typeof(v) == "Instance" and v:IsA("Player") then return v end
+		hit = lookup[tostring(v)]
+		if hit then return hit end
+	end
+	for _, ch in ipairs(model:GetChildren()) do
+		if ch:IsA("ValueBase") then
+			local ok, v = pcall(function() return ch.Value end)
+			if ok then
+				if typeof(v) == "Instance" and v:IsA("Player") then return v end
+				hit = lookup[tostring(v)]
+				if hit then return hit end
+			end
+		end
+	end
+	return nil
+end
+
+-- ===== ESP =====
+local function dropEsp(m)
+	local e = esp[m]
+	if e then
+		e.hl:Destroy()
+		e.bb:Destroy()
+		esp[m] = nil
+	end
+end
+
+local function clearEsp()
+	for m in pairs(esp) do
+		dropEsp(m)
+	end
+end
+
+local function buildEsp(model, root)
+	local hl = Instance.new("Highlight")
+	hl.Adornee = model
+	hl.FillTransparency = 0.6
+	hl.OutlineTransparency = 0
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	hl.Parent = espFolder
+
+	local bb = Instance.new("BillboardGui")
+	bb.Adornee = root
+	bb.AlwaysOnTop = true
+	bb.Size = UDim2.fromOffset(140, 34)
+	bb.StudsOffset = Vector3.new(0, 3, 0)
+	bb.MaxDistance = math.huge
+	bb.Parent = espFolder
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 13
+	label.TextStrokeTransparency = 0.4
+	label.TextColor3 = Color3.new(1, 1, 1)
+	label.Text = ""
+	label.Parent = bb
+
+	return { root = root, ref = root, hl = hl, bb = bb, label = label }
+end
+
+local function collectCandidates(out)
+	local found = 0
+	for _, fname in ipairs(CFG.folders) do
+		local folder = workspace:FindFirstChild(fname)
+		if folder then
+			found += 1
+			local count = 0
+			for _, ch in ipairs(folder:GetChildren()) do
+				if ch:IsA("Model") then
+					out[ch] = true
+					count += 1
+				elseif ch:IsA("Folder") then
+					for _, sub in ipairs(ch:GetChildren()) do
+						if sub:IsA("Model") then
+							out[sub] = true
+							count += 1
+						end
+						if count >= CFG.maxPerFolder then break end
+					end
+				end
+				if count >= CFG.maxPerFolder then break end
+			end
+		end
+	end
+	return found
+end
+
+local function collectHitboxes()
+	local list = {}
+	local f = workspace:FindFirstChild(CFG.hitboxFolder)
+	if f then
+		for _, ch in ipairs(f:GetChildren()) do
+			if ch:IsA("BasePart") and ch.Name == "PlayerHitbox" and plausible(ch.Position) then
+				list[#list + 1] = ch
+			end
+		end
+	end
+	return list
+end
+
+local function nearestPart(pos, parts, radius)
+	local best, bestD = nil, radius
+	for _, p in ipairs(parts) do
+		local d = (p.Position - pos).Magnitude
+		if d < bestD then
+			best, bestD = p, d
+		end
+	end
+	return best
+end
+
+local function nametagText(part)
+	local tag = part:FindFirstChild("nametag")
+	if not tag then return nil end
+	for _, d in ipairs(tag:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Text ~= "" then return d.Text end
+	end
+	return nil
+end
+
+local function findSelfAnchor()
+	for _, fname in ipairs(CFG.folders) do
+		local f = workspace:FindFirstChild(fname)
+		local a = f and f:FindFirstChild(CFG.selfAnchor)
+		if a and a:IsA("BasePart") and plausible(a.Position) then return a.Position end
+	end
+	return nil
+end
+
+local function updateEsp()
+	local cam = workspace.CurrentCamera
+	local camPos = cam and cam.CFrame.Position
+	local lookup = playerLookup()
+	local hitboxes = collectHitboxes()
+	local anchorPos = findSelfAnchor()
+
+	local active = {}
+	local foldersFound = collectCandidates(active)
+
+	local cand = 0
+	local selfModel, selfD = nil, CFG.matchRadius
+	for m in pairs(active) do
+		cand += 1
+		local e = esp[m]
+		if e and (not e.root:IsDescendantOf(m) or not m:IsDescendantOf(workspace)) then
+			dropEsp(m)
+			e = nil
+		end
+		if not e then
+			local root = getRoot(m)
+			if root then
+				e = buildEsp(m, root)
+				esp[m] = e
+			end
+		end
+		if e then
+			local torso = m:FindFirstChild("Torso")
+			e.ref = (torso and torso:IsA("BasePart")) and torso or e.root
+			if anchorPos then
+				local d = (e.ref.Position - anchorPos).Magnitude
+				if d < selfD then
+					selfModel, selfD = m, d
+				end
+			end
+		end
+	end
+
+	for m in pairs(esp) do
+		if not active[m] then dropEsp(m) end
+	end
+
+	local drawn = 0
+	for m, e in pairs(esp) do
+		local hb = nearestPart(e.ref.Position, hitboxes, CFG.matchRadius)
+		local tagName = hb and nametagText(hb)
+		local plr = resolvePlayer(m, lookup) or (tagName and lookup[tagName]) or nil
+		local hide = (m == selfModel) or (plr == LocalPlayer)
+
+		e.hl.Enabled = not hide
+		e.bb.Enabled = not hide
+		if not hide then
+			local color = CFG.defaultColor
+			if plr and plr.Team then color = plr.TeamColor.Color end
+			e.hl.FillColor = color
+			e.hl.OutlineColor = color
+			e.label.TextColor3 = color
+
+			local dist = "?"
+			if camPos then
+				local d = (camPos - e.ref.Position).Magnitude
+				if d == d then dist = tostring(math.floor(d)) end
+			end
+			e.label.Text = string.format("%s\n%s st", plr and plr.Name or tagName or m.Name, dist)
+			drawn += 1
+		end
+	end
+
+	setStatus(string.format("plr %d | cand %d | drawn %d | self %s | box %d | fold %d/%d",
+		#Players:GetPlayers() - 1, cand, drawn, selfModel and "y" or "n", #hitboxes,
+		foldersFound, #CFG.folders))
+end
+
+local acc = 0
+track(RunService.Heartbeat:Connect(function(dt)
+	if not state.esp then return end
+	acc += dt
+	if acc < CFG.tickRate then return end
+	acc = 0
+	local ok, err = pcall(updateEsp)
+	if not ok then
+		warn("[BPEsp] " .. tostring(err))
+		setStatus("ERR: " .. string.sub(tostring(err), 1, 40))
+	end
+end))
+
+-- ===== structure dump =====
+local function fmtAttrs(inst)
+	local parts = {}
+	local n = 0
+	for k, v in pairs(inst:GetAttributes()) do
+		n += 1
+		if n > 15 then break end
+		parts[#parts + 1] = k .. "=" .. tostring(v)
+	end
+	return table.concat(parts, ", ")
+end
+
+local function fmtKids(inst, limit)
+	local parts = {}
+	for i, ch in ipairs(inst:GetChildren()) do
+		if i > limit then break end
+		local s = ch.ClassName .. ":" .. ch.Name
+		if ch:IsA("ValueBase") then
+			local ok, v = pcall(function() return ch.Value end)
+			if ok then s = s .. "=" .. tostring(v) end
+		end
+		parts[#parts + 1] = s
+	end
+	return table.concat(parts, ", ")
+end
+
+local function buildReport()
+	local out = {}
+	local function add(s) out[#out + 1] = s end
+
+	add(string.format("PlaceId %s | StreamingEnabled %s", tostring(game.PlaceId), tostring(workspace.StreamingEnabled)))
+
+	add("--- LocalPlayer ---")
+	add("attrs: " .. fmtAttrs(LocalPlayer))
+	add("children: " .. fmtKids(LocalPlayer, 25))
+
+	add("--- other players (first 4) ---")
+	local shown = 0
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LocalPlayer then
+			shown += 1
+			if shown > 4 then break end
+			add(string.format("%s UserId=%d attrs: %s", plr.Name, plr.UserId, fmtAttrs(plr)))
+			add("  children: " .. fmtKids(plr, 15))
+		end
+	end
+
+	for _, fname in ipairs({ "Entities", "PlayerDummies", "Bodies", "CharacterEquipment", "MobRigs" }) do
+		add("--- workspace." .. fname .. " ---")
+		local folder = workspace:FindFirstChild(fname)
+		if not folder then
+			add("missing")
+		else
+			local kids = folder:GetChildren()
+			add("children: " .. #kids .. " | attrs: " .. fmtAttrs(folder))
+			for i, ch in ipairs(kids) do
+				if i > 6 then break end
+				add(string.format("[%d] %s %s | attrs: %s", i, ch.ClassName, ch.Name, fmtAttrs(ch)))
+				if i <= 3 then
+					add("    kids: " .. fmtKids(ch, 25))
+				end
+			end
+		end
+	end
+
+	add("--- PlayerHitbox nametag texts ---")
+	for i, hb in ipairs(collectHitboxes()) do
+		if i > 6 then break end
+		add(string.format("[%d] pos=%s first text=%s", i, tostring(hb.Position), tostring(nametagText(hb))))
+		local tag = hb:FindFirstChild("nametag")
+		if tag then
+			for _, d in ipairs(tag:GetDescendants()) do
+				if d:IsA("TextLabel") or d:IsA("TextBox") then
+					add("    " .. d:GetFullName() .. " Text=" .. d.Text)
+				end
+			end
+		end
+	end
+
+	return table.concat(out, "\n")
+end
+
+track(btnDump.MouseButton1Click:Connect(function()
+	local ok, report = pcall(buildReport)
+	if not ok then
+		setStatus("dump ERR: " .. string.sub(tostring(report), 1, 30))
+		return
+	end
+	print("[BPEsp dump]\n" .. report)
+	local copied = false
+	if setclipboard then
+		copied = pcall(setclipboard, report)
+	end
+	setStatus(copied and "dump copied to clipboard" or "dump printed to console")
+end))
+
+-- ===== drag =====
+local dragging, dragStart, startPos = false, nil, nil
+track(title.InputBegan:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragging = true
+		dragStart = i.Position
+		startPos = frame.Position
+	end
+end))
+track(UserInputService.InputChanged:Connect(function(i)
+	if dragging and i.UserInputType == Enum.UserInputType.MouseMovement then
+		local d = i.Position - dragStart
+		frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+	end
+end))
+track(UserInputService.InputEnded:Connect(function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+end))
+
+track(UserInputService.InputBegan:Connect(function(i, processed)
+	if processed then return end
+	if i.KeyCode == CFG.panelKey then
+		frame.Visible = not frame.Visible
+	end
+end))
+
+-- ===== buttons =====
+track(btnEsp.MouseButton1Click:Connect(function()
+	state.esp = not state.esp
+	if state.esp then
+		setStatus("starting")
+	else
+		clearEsp()
+		setStatus("idle")
+	end
+	refresh()
+end))
+
+-- ===== single cleanup path =====
+local function destroy()
+	state.esp = false
+	clearEsp()
+	for _, c in ipairs(conns) do
+		pcall(function() c:Disconnect() end)
+	end
+	table.clear(conns)
+	gui:Destroy()
+	env.__BPEsp = nil
+end
+
+track(btnUnload.MouseButton1Click:Connect(destroy))
+
+env.__BPEsp = { destroy = destroy }
+refresh()
