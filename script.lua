@@ -140,11 +140,82 @@ statusLabel.Parent = frame
 local ON = Color3.fromRGB(46, 125, 80)
 local OFF = Color3.fromRGB(52, 52, 62)
 
-local function setStatus(text)
+local stickyUntil = 0
+local function setStatus(text, sticky)
+	if sticky then
+		stickyUntil = os.clock() + 6
+	elseif os.clock() < stickyUntil then
+		return
+	end
 	if text ~= lastStatus then
 		lastStatus = text
 		statusLabel.Text = text
 	end
+end
+
+-- ===== report window (always shown; clipboard is best effort) =====
+local popup = Instance.new("Frame")
+popup.Size = UDim2.fromOffset(480, 340)
+popup.Position = UDim2.fromOffset(330, 120)
+popup.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+popup.BorderSizePixel = 0
+popup.Visible = false
+popup.Parent = gui
+
+local popupTitle = Instance.new("TextLabel")
+popupTitle.Size = UDim2.new(1, -60, 0, 26)
+popupTitle.BackgroundColor3 = Color3.fromRGB(40, 40, 48)
+popupTitle.BorderSizePixel = 0
+popupTitle.Font = Enum.Font.GothamBold
+popupTitle.TextSize = 13
+popupTitle.TextColor3 = Color3.fromRGB(235, 235, 240)
+popupTitle.Text = "Report"
+popupTitle.Parent = popup
+
+local popupClose = Instance.new("TextButton")
+popupClose.Size = UDim2.fromOffset(60, 26)
+popupClose.Position = UDim2.new(1, -60, 0, 0)
+popupClose.BackgroundColor3 = Color3.fromRGB(120, 50, 50)
+popupClose.BorderSizePixel = 0
+popupClose.Font = Enum.Font.GothamBold
+popupClose.TextSize = 13
+popupClose.TextColor3 = Color3.fromRGB(235, 235, 240)
+popupClose.Text = "Close"
+popupClose.Parent = popup
+
+local popupBox = Instance.new("TextBox")
+popupBox.Size = UDim2.new(1, -16, 1, -36)
+popupBox.Position = UDim2.fromOffset(8, 32)
+popupBox.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+popupBox.BorderSizePixel = 0
+popupBox.Font = Enum.Font.Code
+popupBox.TextSize = 12
+popupBox.TextColor3 = Color3.fromRGB(220, 220, 230)
+popupBox.TextXAlignment = Enum.TextXAlignment.Left
+popupBox.TextYAlignment = Enum.TextYAlignment.Top
+popupBox.MultiLine = true
+popupBox.TextWrapped = true
+popupBox.ClearTextOnFocus = false
+popupBox.Text = ""
+popupBox.Parent = popup
+
+local function tryClipboard(text)
+	local candidates = {}
+	if setclipboard then candidates[#candidates + 1] = setclipboard end
+	if toclipboard then candidates[#candidates + 1] = toclipboard end
+	if set_clipboard then candidates[#candidates + 1] = set_clipboard end
+	if type(Clipboard) == "table" and Clipboard.set then candidates[#candidates + 1] = Clipboard.set end
+	for _, fn in ipairs(candidates) do
+		if pcall(fn, text) then return true end
+	end
+	return false
+end
+
+local function copyOrShow(label, text)
+	popupTitle.Text = label .. "  (Ctrl+A, Ctrl+C if not copied)"
+	popupBox.Text = text
+	popup.Visible = true
+	return tryClipboard(text)
 end
 
 local function refresh()
@@ -729,11 +800,12 @@ track(btnDump.MouseButton1Click:Connect(function()
 		return
 	end
 	print("[BPEsp dump]\n" .. report)
-	local copied = false
-	if setclipboard then
-		copied = pcall(setclipboard, report)
-	end
-	setStatus(copied and "dump copied to clipboard" or "dump printed to console")
+	local copied = copyOrShow("Structure dump", report)
+	setStatus(copied and "dump copied, window open" or "dump in window: Ctrl+A, Ctrl+C", true)
+end))
+
+track(popupClose.MouseButton1Click:Connect(function()
+	popup.Visible = false
 end))
 
 -- ===== drag =====
@@ -804,7 +876,7 @@ end))
 track(btnLog.MouseButton1Click:Connect(function()
 	if not logging then
 		if not installHook() then
-			setStatus("hook unsupported on this executor")
+			setStatus("hook unsupported on this executor", true)
 			return
 		end
 		table.clear(remoteStats)
@@ -812,18 +884,15 @@ track(btnLog.MouseButton1Click:Connect(function()
 		logging = true
 		btnLog.Text = "Remote log: ON (click to copy)"
 		btnLog.BackgroundColor3 = ON
-		setStatus("logging: swing at someone, click again")
+		setStatus("logging: swing at someone, click again", true)
 	else
 		logging = false
 		btnLog.Text = "Remote log: off"
 		btnLog.BackgroundColor3 = OFF
 		local report = buildRemoteReport()
 		print("[BPEsp remotes]\n" .. report)
-		local copied = false
-		if setclipboard then
-			copied = pcall(setclipboard, report)
-		end
-		setStatus(copied and "remote log copied to clipboard" or "remote log printed to console")
+		local copied = copyOrShow("Remote log", report)
+		setStatus(copied and "remote log copied, window open" or "remote log in window: Ctrl+A, Ctrl+C", true)
 	end
 end))
 
