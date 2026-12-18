@@ -23,10 +23,14 @@ local CFG = {
 	maxPerFolder = 200,
 	defaultColor = Color3.fromRGB(255, 60, 60),
 	tickRate = 0.15,
+	hitboxScale = 3,                 -- multiplier on PlayerHitbox.Size, uncalibrated
+	hitboxMin = 1.5,
+	hitboxMax = 8,
+	hitboxStep = 0.5,
 	panelKey = Enum.KeyCode.RightShift,
 }
 
-local state = { esp = false }
+local state = { esp = false, hitbox = false, hitboxScale = CFG.hitboxScale }
 local conns = {}
 local esp = {} -- [Model] = { root, ref, hl, bb, label }
 local lastStatus = ""
@@ -66,7 +70,7 @@ espFolder.Name = "ESP"
 espFolder.Parent = gui
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(270, 166)
+frame.Size = UDim2.fromOffset(270, 238)
 frame.Position = UDim2.fromOffset(40, 120)
 frame.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
 frame.BorderSizePixel = 0
@@ -98,12 +102,30 @@ local function mkButton(text, row)
 end
 
 local btnEsp = mkButton("ESP: off", 1)
-local btnDump = mkButton("Dump structure (copy)", 2)
-local btnUnload = mkButton("Unload", 3)
+local btnHitbox = mkButton("Hitbox: off", 2)
+
+local btnMinus = mkButton("-", 3)
+btnMinus.Size = UDim2.fromOffset(48, 28)
+local btnPlus = mkButton("+", 3)
+btnPlus.Size = UDim2.fromOffset(48, 28)
+btnPlus.Position = UDim2.new(1, -56, 0, 34 + 2 * 36)
+
+local sizeLabel = Instance.new("TextLabel")
+sizeLabel.Size = UDim2.new(1, -120, 0, 28)
+sizeLabel.Position = UDim2.fromOffset(60, 34 + 2 * 36)
+sizeLabel.BackgroundTransparency = 1
+sizeLabel.Font = Enum.Font.Gotham
+sizeLabel.TextSize = 14
+sizeLabel.TextColor3 = Color3.fromRGB(235, 235, 240)
+sizeLabel.Text = ""
+sizeLabel.Parent = frame
+
+local btnDump = mkButton("Dump structure (copy)", 4)
+local btnUnload = mkButton("Unload", 5)
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -16, 0, 18)
-statusLabel.Position = UDim2.fromOffset(8, 144)
+statusLabel.Position = UDim2.fromOffset(8, 216)
 statusLabel.BackgroundTransparency = 1
 statusLabel.Font = Enum.Font.Code
 statusLabel.TextSize = 11
@@ -125,6 +147,9 @@ end
 local function refresh()
 	btnEsp.Text = "ESP: " .. (state.esp and "ON" or "off")
 	btnEsp.BackgroundColor3 = state.esp and ON or OFF
+	btnHitbox.Text = "Hitbox: " .. (state.hitbox and "ON" or "off")
+	btnHitbox.BackgroundColor3 = state.hitbox and ON or OFF
+	sizeLabel.Text = string.format("size %.1fx", state.hitboxScale)
 end
 
 -- ===== player name resolution =====
@@ -259,7 +284,10 @@ local function nametagText(part)
 	local tag = part:FindFirstChild("nametag")
 	if not tag then return nil end
 	for _, d in ipairs(tag:GetDescendants()) do
-		if d:IsA("TextLabel") and d.Text ~= "" then return d.Text end
+		if d:IsA("TextLabel") and d.Text ~= "" then
+			local clean = (d.Text:gsub("<[^>]*>", "")):match("^%s*(.-)%s*$")
+			if clean and clean ~= "" then return clean end
+		end
 	end
 	return nil
 end
@@ -357,6 +385,71 @@ track(RunService.Heartbeat:Connect(function(dt)
 		warn("[BPEsp] " .. tostring(err))
 		setStatus("ERR: " .. string.sub(tostring(err), 1, 40))
 	end
+end))
+
+-- ===== hitbox expander =====
+-- Scales workspace.Entities.PlayerHitbox.Size on the client. Whether BlockPvP's server honours
+-- client-side hitbox size is UNCONFIRMED: test against a friend and watch if hits register wider.
+local hitOrig = {}  -- [BasePart] = original Size
+local hitClass = {} -- [BasePart] = "own" | "other"
+local hitAcc = 0
+
+local function restoreHitboxes()
+	for part, size in pairs(hitOrig) do
+		if part.Parent then part.Size = size end
+		hitOrig[part] = nil
+	end
+	table.clear(hitClass)
+end
+
+local function classifyHitboxes()
+	local hitboxes = collectHitboxes()
+	local anchorPos = findSelfAnchor()
+	local ownPart = anchorPos and nearestPart(anchorPos, hitboxes, CFG.matchRadius) or nil
+	for _, part in ipairs(hitboxes) do
+		local tag = nametagText(part)
+		local isOwn = (part == ownPart) or (tag ~= nil and (tag == LocalPlayer.Name or tag == LocalPlayer.DisplayName))
+		if isOwn then
+			if hitOrig[part] then
+				part.Size = hitOrig[part]
+				hitOrig[part] = nil
+			end
+			hitClass[part] = "own"
+		else
+			hitClass[part] = "other"
+		end
+	end
+end
+
+local function enforceHitboxes()
+	for part, kind in pairs(hitClass) do
+		if not part.Parent then
+			hitClass[part] = nil
+			hitOrig[part] = nil
+		elseif kind == "other" then
+			if not hitOrig[part] then
+				local s = part.Size
+				if plausible(s) then hitOrig[part] = s end
+			end
+			local orig = hitOrig[part]
+			if orig then
+				local target = orig * state.hitboxScale
+				if part.Size ~= target then part.Size = target end
+			end
+		end
+	end
+end
+
+track(RunService.Heartbeat:Connect(function(dt)
+	if not state.hitbox then return end
+	hitAcc += dt
+	if hitAcc >= 0.5 then
+		hitAcc = 0
+		local ok, err = pcall(classifyHitboxes)
+		if not ok then warn("[BPEsp] hitbox classify: " .. tostring(err)) end
+	end
+	local ok, err = pcall(enforceHitboxes)
+	if not ok then warn("[BPEsp] hitbox enforce: " .. tostring(err)) end
 end))
 
 -- ===== structure dump =====
@@ -493,9 +586,28 @@ track(btnEsp.MouseButton1Click:Connect(function()
 	refresh()
 end))
 
+track(btnHitbox.MouseButton1Click:Connect(function()
+	state.hitbox = not state.hitbox
+	if state.hitbox then
+		hitAcc = 1
+	else
+		restoreHitboxes()
+	end
+	refresh()
+end))
+
+local function stepScale(delta)
+	state.hitboxScale = math.clamp(state.hitboxScale + delta, CFG.hitboxMin, CFG.hitboxMax)
+	refresh()
+end
+track(btnMinus.MouseButton1Click:Connect(function() stepScale(-CFG.hitboxStep) end))
+track(btnPlus.MouseButton1Click:Connect(function() stepScale(CFG.hitboxStep) end))
+
 -- ===== single cleanup path =====
 local function destroy()
 	state.esp = false
+	state.hitbox = false
+	restoreHitboxes()
 	clearEsp()
 	for _, c in ipairs(conns) do
 		pcall(function() c:Disconnect() end)
