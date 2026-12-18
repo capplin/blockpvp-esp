@@ -59,6 +59,7 @@ end
 local gui = Instance.new("ScreenGui")
 gui.Name = "BPEsp"
 gui.ResetOnSpawn = false
+gui.DisplayOrder = 10000 -- panel was invisible at 0 and drew once raised to 3000 (that test also moved it); cause not isolated further
 local okParent = pcall(function()
 	gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
 end)
