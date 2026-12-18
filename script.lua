@@ -633,68 +633,119 @@ local function fmtArg(v, depth)
 	return tostring(v)
 end
 
+local hookSeen, hookMethodHits, fnHits = 0, 0, 0
+local fnHooks = {} -- { target, old }
+local lastSelf, lastStr, lastT = nil, "", 0
+
+local function recordCall(self, method, args)
+	pcall(function()
+		local cls = self.ClassName
+		if cls == "RemoteEvent" or cls == "RemoteFunction" or cls == "UnreliableRemoteEvent" then
+			local parts = {}
+			for i = 1, args.n do
+				parts[i] = fmtArg(args[i], 0)
+			end
+			local str = string.sub(method .. "(" .. table.concat(parts, ", ") .. ")", 1, 300)
+			local now = os.clock()
+			-- the same call can arrive through both hook layers within one instant
+			if lastSelf == self and lastStr == str and now - lastT < 0.001 then return end
+			lastSelf, lastStr, lastT = self, str, now
+
+			local path = pathOf(self)
+			local s = remoteStats[path]
+			if not s then
+				remoteOrder += 1
+				s = { n = 0, args = "", order = remoteOrder, cls = cls }
+				remoteStats[path] = s
+			end
+			s.n += 1
+			s.args = str
+		end
+	end)
+end
+
 local function namecallHandler(self, ...)
 	local method = getnamecallmethod()
-	if logging and (method == "FireServer" or method == "InvokeServer") then
-		local args = table.pack(...)
-		pcall(function()
-			local cls = self.ClassName
-			if cls == "RemoteEvent" or cls == "RemoteFunction" then
-				local path = pathOf(self)
-				local s = remoteStats[path]
-				if not s then
-					remoteOrder += 1
-					s = { n = 0, args = "", order = remoteOrder }
-					remoteStats[path] = s
-				end
-				s.n += 1
-				local parts = {}
-				for i = 1, args.n do
-					parts[i] = fmtArg(args[i], 0)
-				end
-				s.args = string.sub(method .. "(" .. table.concat(parts, ", ") .. ")", 1, 300)
-			end
-		end)
+	if logging then
+		hookSeen += 1
+		if method == "FireServer" or method == "InvokeServer" then
+			hookMethodHits += 1
+			recordCall(self, method, table.pack(...))
+		end
 	end
 	return oldNamecall(self, ...)
 end
 
-local function installHook()
-	if hookMode then return true end
-	if not getnamecallmethod then return false end
+local function installFnHooks()
+	if not hookfunction then return end
 	local wrap = newcclosure or function(f) return f end
-	local ok = pcall(function()
-		if hookmetamethod then
-			oldNamecall = hookmetamethod(game, "__namecall", wrap(namecallHandler))
-			hookMode = "hookmeta"
-		else
-			rawMt = getrawmetatable(game)
-			oldNamecall = rawMt.__namecall
-			setreadonly(rawMt, false)
-			rawMt.__namecall = wrap(namecallHandler)
-			setreadonly(rawMt, true)
-			hookMode = "rawmeta"
-		end
-	end)
-	if not ok then
-		hookMode = nil
-		oldNamecall = nil
+	local samples = {
+		{ "RemoteEvent", "FireServer" },
+		{ "RemoteFunction", "InvokeServer" },
+		{ "UnreliableRemoteEvent", "FireServer" },
+	}
+	for _, sample in ipairs(samples) do
+		pcall(function()
+			local className, method = sample[1], sample[2]
+			local inst = Instance.new(className)
+			local target = inst[method]
+			inst:Destroy()
+			local old
+			old = hookfunction(target, wrap(function(self, ...)
+				if logging then
+					fnHits += 1
+					recordCall(self, method, table.pack(...))
+				end
+				return old(self, ...)
+			end))
+			fnHooks[#fnHooks + 1] = { target = target, old = old }
+		end)
 	end
-	return ok and hookMode ~= nil
+end
+
+local function installHook()
+	if hookMode or #fnHooks > 0 then return true end
+	local wrap = newcclosure or function(f) return f end
+	if getnamecallmethod then
+		local ok = pcall(function()
+			if hookmetamethod then
+				oldNamecall = hookmetamethod(game, "__namecall", wrap(namecallHandler))
+				hookMode = "hookmeta"
+			else
+				rawMt = getrawmetatable(game)
+				oldNamecall = rawMt.__namecall
+				setreadonly(rawMt, false)
+				rawMt.__namecall = wrap(namecallHandler)
+				setreadonly(rawMt, true)
+				hookMode = "rawmeta"
+			end
+		end)
+		if not ok then
+			hookMode = nil
+			oldNamecall = nil
+		end
+	end
+	installFnHooks()
+	return hookMode ~= nil or #fnHooks > 0
 end
 
 local function removeHook()
-	if not hookMode then return end
-	pcall(function()
-		if hookMode == "hookmeta" then
-			hookmetamethod(game, "__namecall", oldNamecall)
-		else
-			setreadonly(rawMt, false)
-			rawMt.__namecall = oldNamecall
-			setreadonly(rawMt, true)
-		end
-	end)
-	hookMode = nil
+	if hookMode then
+		pcall(function()
+			if hookMode == "hookmeta" then
+				hookmetamethod(game, "__namecall", oldNamecall)
+			else
+				setreadonly(rawMt, false)
+				rawMt.__namecall = oldNamecall
+				setreadonly(rawMt, true)
+			end
+		end)
+		hookMode = nil
+	end
+	for _, h in ipairs(fnHooks) do
+		pcall(function() hookfunction(h.target, h.old) end)
+	end
+	table.clear(fnHooks)
 end
 
 local function buildRemoteReport()
@@ -703,11 +754,27 @@ local function buildRemoteReport()
 		list[#list + 1] = { path = path, n = s.n, args = s.args, order = s.order }
 	end
 	table.sort(list, function(a, b) return a.order < b.order end)
-	local out = { "outgoing remote calls (n = count, last args):" }
+	local out = {
+		string.format("hooks: namecall=%s (%d calls seen, %d FireServer/InvokeServer) | function hooks=%d (%d hits)",
+			tostring(hookMode), hookSeen, hookMethodHits, #fnHooks, fnHits),
+		"outgoing remote calls (n = count, last args):",
+	}
 	for _, r in ipairs(list) do
 		out[#out + 1] = string.format("%s | n=%d | %s", r.path, r.n, r.args)
 	end
 	if #list == 0 then out[#out + 1] = "none captured" end
+
+	out[#out + 1] = "--- every remote instance in the game (static list) ---"
+	local found = 0
+	for _, d in ipairs(game:GetDescendants()) do
+		if d:IsA("BaseRemoteEvent") or d:IsA("RemoteFunction") then
+			found += 1
+			if found <= 80 then
+				out[#out + 1] = d.ClassName .. " " .. pathOf(d)
+			end
+		end
+	end
+	out[#out + 1] = "total " .. found
 	return table.concat(out, "\n")
 end
 
@@ -881,6 +948,7 @@ track(btnLog.MouseButton1Click:Connect(function()
 		end
 		table.clear(remoteStats)
 		remoteOrder = 0
+		hookSeen, hookMethodHits, fnHits = 0, 0, 0
 		logging = true
 		btnLog.Text = "Remote log: ON (click to copy)"
 		btnLog.BackgroundColor3 = ON
