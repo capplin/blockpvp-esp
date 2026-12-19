@@ -685,15 +685,60 @@ local function recordCall(self, method, args)
 	end)
 end
 
+-- server -> client events need no hook: OnClientEvent can be connected directly
+local incomingStats = {} -- [path] = { n, args, order }
+local incomingOrder = 0
+local incomingConns = {}
+local hookErr = nil
+
+local function startIncoming()
+	for _, d in ipairs(game:GetDescendants()) do
+		if d:IsA("BaseRemoteEvent") then
+			local ok, conn = pcall(function()
+				return d.OnClientEvent:Connect(function(...)
+					if not logging then return end
+					local args = table.pack(...)
+					pcall(function()
+						local path = pathOf(d)
+						local s = incomingStats[path]
+						if not s then
+							incomingOrder += 1
+							s = { n = 0, args = "", order = incomingOrder }
+							incomingStats[path] = s
+						end
+						s.n += 1
+						local parts = {}
+						for i = 1, args.n do
+							parts[i] = fmtArg(args[i], 0)
+						end
+						s.args = string.sub("(" .. table.concat(parts, ", ") .. ")", 1, 300)
+					end)
+				end)
+			end)
+			if ok and conn then incomingConns[#incomingConns + 1] = conn end
+		end
+	end
+end
+
+local function stopIncoming()
+	for _, c in ipairs(incomingConns) do
+		pcall(function() c:Disconnect() end)
+	end
+	table.clear(incomingConns)
+end
+
 local function installFnHooks()
-	if not hookfunction then return end
+	if not hookfunction then
+		hookErr = "hookfunction is not defined in this executor"
+		return
+	end
 	local wrap = newcclosure or function(f) return f end
 	local samples = {
 		{ "RemoteEvent", "FireServer" },
 		{ "UnreliableRemoteEvent", "FireServer" },
 	}
 	for _, sample in ipairs(samples) do
-		pcall(function()
+		local okh, errh = pcall(function()
 			local className, method = sample[1], sample[2]
 			local inst = Instance.new(className)
 			local target = inst[method]
@@ -708,6 +753,7 @@ local function installFnHooks()
 			end))
 			fnHooks[#fnHooks + 1] = { target = target, old = old }
 		end)
+		if not okh then hookErr = tostring(errh) end
 	end
 end
 
@@ -731,13 +777,26 @@ local function buildRemoteReport()
 	end
 	table.sort(list, function(a, b) return a.order < b.order end)
 	local out = {
-		string.format("FireServer hooks installed=%d | calls captured=%d", #fnHooks, fnHits),
+		string.format("FireServer hooks installed=%d | calls captured=%d | hookfunction=%s newcclosure=%s",
+			#fnHooks, fnHits, tostring(hookfunction ~= nil), tostring(newcclosure ~= nil)),
+		"hook error: " .. tostring(hookErr),
 		"outgoing remote calls (n = count, last args):",
 	}
 	for _, r in ipairs(list) do
 		out[#out + 1] = string.format("%s | n=%d | %s", r.path, r.n, r.args)
 	end
 	if #list == 0 then out[#out + 1] = "none captured" end
+
+	local ilist = {}
+	for path, s in pairs(incomingStats) do
+		ilist[#ilist + 1] = { path = path, n = s.n, args = s.args, order = s.order }
+	end
+	table.sort(ilist, function(a, b) return a.order < b.order end)
+	out[#out + 1] = "--- incoming server->client events during the log (n = count, last args) ---"
+	for _, r in ipairs(ilist) do
+		out[#out + 1] = string.format("%s | n=%d | %s", r.path, r.n, r.args)
+	end
+	if #ilist == 0 then out[#out + 1] = "none captured" end
 
 	out[#out + 1] = "--- every remote instance in the game (static list) ---"
 	local found = 0
@@ -917,23 +976,25 @@ end))
 
 track(btnLog.MouseButton1Click:Connect(function()
 	if not logging then
-		if not installHook() then
-			setStatus("hook unsupported on this executor", true)
-			return
-		end
+		local hooked = installHook()
 		table.clear(remoteStats)
+		table.clear(incomingStats)
 		remoteOrder = 0
+		incomingOrder = 0
 		fnHits = 0
+		startIncoming()
 		logging = true
 		btnLog.Text = "Remote log: ON (click to copy)"
 		btnLog.BackgroundColor3 = ON
-		setStatus("logging: swing at someone, click again", true)
+		setStatus(hooked and "logging out+in: swing at someone, click again"
+			or "no hook support: logging server->client only, swing, click again", true)
 	else
 		logging = false
 		btnLog.Text = "Remote log: off"
 		btnLog.BackgroundColor3 = OFF
 		local report = buildRemoteReport()
 		removeHook()
+		stopIncoming()
 		print("[BPEsp remotes]\n" .. report)
 		local copied = copyOrShow("Remote log", report)
 		setStatus(copied and "remote log copied, window open" or "remote log in window: Ctrl+A, Ctrl+C", true)
@@ -949,6 +1010,7 @@ local function destroy()
 	state.boxes = false
 	logging = false
 	removeHook()
+	stopIncoming()
 	clearBoxes()
 	restoreHitboxes()
 	clearEsp()
